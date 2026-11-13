@@ -6,6 +6,7 @@ fixtures stand on their own, whatever the module declares.
 """
 import datetime
 from io import StringIO
+from types import SimpleNamespace
 from unittest import mock
 
 from django.contrib.auth.models import AnonymousUser
@@ -13,12 +14,14 @@ from django.core.cache import caches
 from django.core.exceptions import PermissionDenied
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import DatabaseError, connection
 from django.db.models import Q
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 
 import core
-from core.cache_control import get_cache_info
-from core.models import RoleRight
+from core.cache_control import get_cache_info, set_user_rights
+from core.models import Role, RoleRight
 from core.schema import update_or_create_role
 from core.services.userServices import create_or_update_user_roles
 from core.test_helpers import (
@@ -34,9 +37,17 @@ from location.gql_mutations import (
     MoveLocationMutation,
     UpdateLocationMutation,
 )
-from location.models import Location, LocationManager, OfficerVillage, UserDistrict
+from location.models import (
+    HealthFacility,
+    Location,
+    LocationManager,
+    OfficerVillage,
+    UserDistrict,
+    is_unrestricted_for_locations,
+)
+from location.schema import Query
 from location.services import LocationService
-from location.test_helpers import assign_user_districts, create_test_village
+from location.test_helpers import assign_user_districts, create_test_health_facility, create_test_village
 
 ALL_LOCATIONS = 121907
 QUERY_LOCATIONS = 121901
@@ -150,10 +161,10 @@ class AllLocationsFixture(TestCase):
 @override_settings(ROW_SECURITY=True)
 class AllLocationsRightFilterTest(AllLocationsFixture):
     def test_right_is_declared(self):
-        self.assertEqual(LocationConfig.gql_query_all_locations_perms, [str(ALL_LOCATIONS)])
+        self.assertEqual(LocationConfig.gql_access_all_locations_perms, [str(ALL_LOCATIONS)])
         from location.apps import RIGHTS
 
-        self.assertEqual(RIGHTS.django_perm_names("location", "allLocations"), ["location.view_all_locations"])
+        self.assertEqual(RIGHTS.django_perm_names("location", "accessAll"), ["location.access_all_location"])
 
     def test_holder_without_grant_reads_every_district(self):
         self.assertFalse(UserDistrict.objects.filter(user=self.holder.i_user).exists())
@@ -179,6 +190,41 @@ class AllLocationsRightFilterTest(AllLocationsFixture):
 
     def test_non_holder_with_one_district_reads_that_district(self):
         self.assertEqual(self.first_district_only(), self.reads(self.granted))
+
+    def test_members_of_a_deleted_role_are_not_unrestricted(self):
+        self.holder_role.delete_history()
+        # core still lists the right of the deleted role among the user's rights
+        self.assertIn(ALL_LOCATIONS, self.holder.i_user.rights)
+        self.assertFalse(is_unrestricted_for_locations(self.holder))
+        self.assertEqual(self.nothing(), self.reads(self.holder))
+
+    def health_facilities(self):
+        first = create_test_health_facility("ALLLOCH1", self.d1.id)
+        second = create_test_health_facility("ALLLOCH2", self.d2.id)
+        return {first.id, second.id}
+
+    def test_health_facility_queryset(self):
+        ids = self.health_facilities()
+
+        def reads(user):
+            return ids & set(HealthFacility.get_queryset(None, user).values_list("id", flat=True))
+
+        self.assertEqual(ids, reads(self.holder))
+        self.assertEqual(set(), reads(self.plain))
+        self.assertEqual(ids & set(HealthFacility.objects.filter(location=self.d1).values_list("id", flat=True)),
+                         reads(self.granted))
+
+    def test_health_facilities_str(self):
+        ids = self.health_facilities()
+
+        def reads(user):
+            info = SimpleNamespace(context=SimpleNamespace(user=user))
+            return ids & set(Query.resolve_health_facilities_str(None, info).values_list("id", flat=True))
+
+        self.assertEqual(ids, reads(self.holder))
+        self.assertEqual(set(), reads(self.plain))
+        self.assertEqual(ids & set(HealthFacility.objects.filter(location=self.d1).values_list("id", flat=True)),
+                         reads(self.granted))
 
 
 @override_settings(ROW_SECURITY=True)
@@ -222,26 +268,41 @@ class AllLocationsRightGrantsNothingElseTest(AllLocationsFixture):
 
 
 class AllLocationsRightSwitchesTest(AllLocationsFixture):
-    """With row security off or no_location_check on, the right changes nothing."""
+    """Whatever row security and no_location_check say, a holder reads what a superuser reads."""
 
-    def assert_holder_reads_as_non_holder(self):
-        self.assertEqual(self.reads(self.plain), self.reads(self.holder))
+    def assert_holder_reads_as_superuser(self):
+        superuser = create_test_interactive_user(username="allloc_super")
+        self.assertEqual(self.every_district(), self.reads(self.holder))
+        self.assertEqual(self.reads(superuser), self.reads(self.holder))
 
     @override_settings(ROW_SECURITY=False)
     def test_row_security_off(self):
-        self.assert_holder_reads_as_non_holder()
+        self.assert_holder_reads_as_superuser()
 
     @override_settings(ROW_SECURITY=True)
     def test_no_location_check(self):
         with mock.patch.object(LocationConfig, "no_location_check", True):
-            self.assert_holder_reads_as_non_holder()
+            self.assert_holder_reads_as_superuser()
+
+    def test_holder_officer_reads_as_superuser_officer(self):
+        superuser = create_test_interactive_user(username="allloc_super")
+        for login in ("allloc_holder", "allloc_super"):
+            create_test_officer(custom_props={"code": login, "has_login": True}, villages=[self.v1])
+        for row_security, no_location_check in ((True, False), (False, False), (True, True)):
+            with self.subTest(row_security=row_security, no_location_check=no_location_check), \
+                    override_settings(ROW_SECURITY=row_security), \
+                    mock.patch.object(LocationConfig, "no_location_check", no_location_check):
+                self.setUp()
+                self.assertTrue(self.holder.i_user.is_officer)
+                self.assertTrue(superuser.i_user.is_officer)
+                self.assertEqual({self.d1.id, self.d2.id}, self.allowed_districts(superuser))
+                self.assertEqual(self.allowed_districts(superuser), self.allowed_districts(self.holder))
+                self.assertEqual(self.location_queryset(superuser), self.location_queryset(self.holder))
 
 
 @override_settings(ROW_SECURITY=True)
 class AllLocationsRightOtherUsersTest(AllLocationsFixture):
     def test_only_interactive_users_hold_it(self):
-        from location.models import is_unrestricted_for_locations
-
         self.assertTrue(is_unrestricted_for_locations(self.holder))
         self.assertTrue(is_unrestricted_for_locations(self.holder.i_user))
         self.assertFalse(is_unrestricted_for_locations(self.plain))
@@ -319,6 +380,33 @@ class AllLocationsRightCacheTest(AllLocationsFixture):
         create_or_update_user_roles(self.granted.i_user, [], None)
         self.assert_cached_reads(self.first_district_only())
 
+    def test_stale_rights_cached_before_commit_do_not_keep_a_withdrawn_right(self):
+        self.assertEqual(self.every_district(), self.reads(self.holder))
+        stale = list(self.holder.i_user.rights)
+        self.assertIn(ALL_LOCATIONS, stale)
+        with self.captureOnCommitCallbacks(execute=True):
+            role_right = RoleRight.objects.get(role=self.holder_role, right_id=ALL_LOCATIONS)
+            role_right.validity_to = datetime.datetime.now()
+            role_right.save()
+            # a request reading the committed rights before the withdrawal commits
+            set_user_rights(self.holder.i_user.id, stale)
+        self.assertIn(ALL_LOCATIONS, self.holder.i_user.rights)
+        self.assertFalse(is_unrestricted_for_locations(self.holder))
+        self.assertEqual(self.nothing(), self.reads(self.holder))
+
+    def test_a_holder_pays_one_query_and_a_non_holder_none(self):
+        def queries(user, expected):
+            self.assertEqual(expected, is_unrestricted_for_locations(user.i_user))  # warms the rights cache
+            with CaptureQueriesContext(connection) as context:
+                self.assertEqual(expected, is_unrestricted_for_locations(user.i_user))
+            return [query["sql"] for query in context.captured_queries]
+
+        plain = queries(self.plain, False)
+        holder = queries(self.holder, True)
+        self.assertEqual(len(plain) + 1, len(holder), {"non-holder": plain, "holder": holder})
+        self.assertEqual(0, sum('"tblRoleRight"' in sql for sql in plain), plain)
+        self.assertEqual(1, sum('"tblRoleRight"' in sql for sql in holder), holder)
+
     def test_district_added_reaches_a_holder(self):
         self.assertEqual(self.every_district(), self.reads(self.holder))
         v3 = create_test_village({"code": "ALLLOCV3"})
@@ -363,7 +451,7 @@ class AuditAllLocationsRightTest(TestCase):
     def test_flags_a_holder_with_district_grants(self):
         assign_user_districts(self.user, [self.district.code])
         out, error = self.audit()
-        self.assertIsNotNone(error)
+        self.assertEqual(1, error.returncode, out)
         self.assertIn(
             f'FLAG user "allloc_aud_user" (id {self.user.i_user.id}) holds the right and has 1 valid district grant(s)',
             out,
@@ -375,7 +463,7 @@ class AuditAllLocationsRightTest(TestCase):
         grant(stray)
         with mock.patch.object(LocationConfig, "all_locations_expected_roles", ["AllLocCentral"]):
             out, error = self.audit()
-        self.assertIsNotNone(error)
+        self.assertEqual(1, error.returncode, out)
         self.assertIn(
             f'FLAG role "AllLocStray" (id {stray.id}) holds the right and is not in all_locations_expected_roles',
             out,
@@ -385,3 +473,34 @@ class AuditAllLocationsRightTest(TestCase):
         with mock.patch.object(LocationConfig, "all_locations_expected_roles", ["AllLocCentral", "AllLocStray"]):
             out, error = self.audit()
         self.assertIsNone(error, out)
+
+    def test_flags_a_deleted_role_with_active_users(self):
+        self.central.delete_history()
+        out, error = self.audit()
+        self.assertEqual(1, error.returncode, out)
+        self.assertIn(
+            f'FLAG role "AllLocCentral" (id {self.central.id}) holds the right, is deleted and has 1 active user(s)',
+            out,
+        )
+
+    def test_flags_a_blocked_role_with_active_users(self):
+        Role.objects.filter(id=self.central.id).update(is_blocked=True)
+        out, error = self.audit()
+        self.assertEqual(1, error.returncode, out)
+        self.assertIn(
+            f'FLAG role "AllLocCentral" (id {self.central.id}) holds the right, is blocked and has 1 active user(s)',
+            out,
+        )
+
+    def test_does_not_flag_a_deleted_role_without_active_users(self):
+        empty = create_test_role(["gql_query_locations_perms"], name="AllLocEmpty")
+        grant(empty)
+        empty.delete_history()
+        out, error = self.audit()
+        self.assertIsNone(error, out)
+        self.assertIn(f'role "AllLocEmpty" (id {empty.id}, deleted): 0 active user(s)', out)
+
+    def test_a_failure_exits_with_code_2(self):
+        with mock.patch.object(RoleRight.objects, "filter", side_effect=DatabaseError("unreachable")):
+            out, error = self.audit()
+        self.assertEqual(2, error.returncode, out)

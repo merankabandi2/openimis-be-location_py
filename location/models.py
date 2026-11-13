@@ -79,23 +79,33 @@ def free_cache_post_user_save(sender, instance, **kwargs):
 
 
 def is_unrestricted_for_locations(user):
-    """Whether the location filter lets ``user`` see every location.
+    """Whether the location check lets ``user`` reach every location.
 
-    A superuser always is. An interactive user is when one of its roles holds the
-    all-locations right (``LocationConfig.gql_query_all_locations_perms``), while
-    row security is on and ``no_location_check`` is off: with either switch the
-    right changes nothing. Officers, claim administrators, technical and anonymous
-    users are judged on ``is_superuser`` alone.
+    It covers reads and the writes the user's other rights allow wherever callers
+    check locations (``is_allowed``, ``get_allowed_ids``, the location filters).
+    A superuser always is. An interactive user is when a valid role, held through a
+    valid assignment, carries the all-locations right
+    (``LocationConfig.gql_access_all_locations_perms``). Officers, claim
+    administrators, technical and anonymous users are judged on ``is_superuser`` alone.
     """
     if user.is_superuser:
         return True
-    if not settings.ROW_SECURITY or LocationConfig.no_location_check:
-        return False
     i_user = core_models.InteractiveUser.is_interactive_user(user)
     if i_user is None:
         return False
-    wanted = {str(right) for right in LocationConfig.gql_query_all_locations_perms or ()}
-    return bool(wanted) and any(str(right) in wanted for right in i_user.rights)
+    wanted = {str(right) for right in LocationConfig.gql_access_all_locations_perms or ()}
+    if not wanted or not any(str(right) in wanted for right in i_user.rights):
+        return False
+    # The cached rights answer "no" alone. A "yes" is confirmed in the database: the
+    # cache can hold a right withdrawn since it was filled (an entry rebuilt before the
+    # withdrawal commits lives until its TTL), and it counts the rights of a deleted role.
+    return core_models.RoleRight.objects.filter(
+        *core_models.RoleRight.filter_validity(),
+        *core_models.Role.filter_validity(prefix="role__"),
+        *core_models.UserRole.filter_validity(prefix="role__user_roles__"),
+        right_id__in=[int(right) for right in wanted],
+        role__user_roles__user_id=i_user.id,
+    ).exists()
 
 
 class LocationManager(CachedManager):
