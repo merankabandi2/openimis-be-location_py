@@ -7,7 +7,9 @@ MODULE_NAME = "location"
 
 # Rights, by entity then by action. `move` and `createRegion` are business actions with
 # their own identifier: moving a location within the tree and creating a region are not
-# the same thing as modifying or creating any given location.
+# the same thing as modifying or creating any given location. `allLocations` lifts the
+# location filter for its holder (see models.is_unrestricted_for_locations) and grants
+# nothing else.
 DJANGO_PERMS = {
     "location": {
         "query": ("location.view_location", 121901),
@@ -16,6 +18,7 @@ DJANGO_PERMS = {
         "delete": ("location.delete_location", 121904),
         "move": ("location.move_location", 121905),
         "createRegion": ("location.add_region_location", 121906),
+        "allLocations": ("location.view_all_locations", 121907),
     },
     "healthFacility": {
         "query": ("location.view_healthfacility", 121101),
@@ -32,6 +35,7 @@ _PERM_CFG = {
     "gql_mutation_delete_locations_perms": ("location", "delete"),
     "gql_mutation_move_location_perms": ("location", "move"),
     "gql_mutation_create_region_locations_perms": ("location", "createRegion"),
+    "gql_query_all_locations_perms": ("location", "allLocations"),
     "gql_query_health_facilities_perms": ("healthFacility", "query"),
     "gql_mutation_create_health_facilities_perms": ("healthFacility", "create"),
     "gql_mutation_edit_health_facilities_perms": ("healthFacility", "update"),
@@ -49,6 +53,9 @@ require = RIGHTS.require
 DEFAULT_CFG = {
     "location_types": ["R", "D", "W", "V"],
     "no_location_check": False,
+    # Names of the roles expected to hold the all-locations right; read only by
+    # the audit_all_locations_right command. None: not checked.
+    "all_locations_expected_roles": None,
     "health_facility_level": [
         {
             "code": "D",
@@ -81,10 +88,12 @@ class LocationConfig(AppConfig):
     gql_mutation_edit_locations_perms = RIGHTS.perms("location", "update")
     gql_mutation_delete_locations_perms = RIGHTS.perms("location", "delete")
     gql_mutation_move_location_perms = RIGHTS.perms("location", "move")
+    gql_query_all_locations_perms = RIGHTS.perms("location", "allLocations")
     gql_mutation_create_health_facilities_perms = RIGHTS.perms("healthFacility", "create")
     gql_mutation_edit_health_facilities_perms = RIGHTS.perms("healthFacility", "update")
     gql_mutation_delete_health_facilities_perms = RIGHTS.perms("healthFacility", "delete")
     no_location_check = None
+    all_locations_expected_roles = None
     health_facility_level = []
     health_facility_contract_dates_mandatory = None
 

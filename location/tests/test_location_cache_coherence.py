@@ -15,7 +15,7 @@ from django.test import TestCase, override_settings
 
 import core
 from core.cache_control import get_cache_info
-from core.test_helpers import create_test_interactive_user
+from core.test_helpers import create_test_interactive_user, create_test_role
 from core.utils import clear_access_cache
 from location.models import LocationManager, UserDistrict
 from location.test_helpers import assign_user_districts, create_test_village
@@ -37,8 +37,12 @@ class LocationCacheCoherenceTest(TestCase):
     def setUpTestData(cls):
         cls.first = district_of(create_test_village({"code": "OP3281V1"}))
         cls.second = district_of(create_test_village({"code": "OP3281V2"}))
-        # not a superuser: its allowed set comes from its own district assignments
-        cls.user = create_test_interactive_user(username="op3281user", custom_props={"is_superuser": False})
+        # not a superuser, and a role without the all-locations right: its allowed
+        # set comes from its own district assignments
+        role = create_test_role(["gql_query_locations_perms"], name="OP3281Role")
+        cls.user = create_test_interactive_user(
+            username="op3281user", roles=[role.id], custom_props={"is_superuser": False}
+        )
         assign_user_districts(cls.user, [cls.first.code])
 
     def setUp(self):
