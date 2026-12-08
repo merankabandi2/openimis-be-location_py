@@ -1,11 +1,11 @@
 import json
-from typing import Union
+from typing import Iterable, Optional, Union
 from uuid import UUID
 
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db.models import Q
+from django.db.models import OuterRef, Q, QuerySet
 from django.utils.translation import gettext as _
 
 from core.signals import register_service_signal
@@ -15,6 +15,7 @@ from location.models import (
     HealthFacility,
     HealthFacilityCatchment,
     UserDistrict,
+    location_level_count,
 )
 
 
@@ -33,32 +34,71 @@ def check_authentication(function):
     return wrapper
 
 
+def _location_lookup(hops, attribute):
+    return "__".join(["parent"] * hops + [attribute])
+
+
 def get_ancestor_location_filter(
-    ancestor_uuid: Union[str, UUID], location_field="location", levels=4
+    ancestor_uuid: Union[str, UUID, Iterable, None] = None,
+    location_field="location",
+    levels: Optional[int] = None,
+    *,
+    ancestor_ids=None,
+    include_self=True,
+    valid_ancestor=True,
 ) -> Q:
     """
-    A generic service that return a Q object that can be used to filter if a model belongs to a location
-    or any of its children.
+    A Q object matching the rows located on one of the ancestor locations or
+    anywhere beneath them, whatever the depth of the location tree.
 
-    :param ancestor_uuid: UUID of the target location
-    :param location_field: The name of the location field in the filtered model
-    :param levels: The number of location levels to search up. Should not change until location rework.
-    :return: Q object that checks parent locations "levels" levels deep
+    :param ancestor_uuid: UUID, or iterable of UUIDs, of the ancestor locations
+    :param location_field: path from the filtered model to its location; ""
+        filters the Location model itself, so the result is the locations
+        under the ancestors
+    :param levels: number of location levels searched up from a row's
+        location, the row's own location included; None takes the levels of
+        the tree in use (location_level_count)
+    :param ancestor_ids: ancestor location ids instead of UUIDs: one id, an
+        iterable or queryset of ids, or an OuterRef
+    :param include_self: whether a row located on an ancestor itself matches
+    :param valid_ancestor: whether the ancestor must be a valid location
+    :return: on Location, one lookup per level ORed together; on another
+        model, its location among those locations, as a subquery
     """
-    filters = Q(
+    if (ancestor_uuid is None) == (ancestor_ids is None):
+        raise ValueError("Give exactly one of ancestor_uuid and ancestor_ids")
+    attribute, ancestors = (
+        ("uuid", ancestor_uuid) if ancestor_ids is None else ("id", ancestor_ids)
+    )
+    if isinstance(ancestors, QuerySet):
+        attribute += "__in"
+    elif not isinstance(ancestors, (str, bytes, int, UUID)) and not hasattr(
+        ancestors, "resolve_expression"
+    ):
+        ancestors = list(ancestors)
+        attribute += "__in"
+    if location_field and isinstance(ancestors, OuterRef):
+        # The lookups run one query deeper, in the subquery on Location.
+        ancestors = OuterRef(ancestors)
+    if levels is None:
+        levels = location_level_count()
+
+    locations = None
+    for hops in range(0 if include_self else 1, levels):
+        condition = {_location_lookup(hops, attribute): ancestors}
+        if valid_ancestor:
+            condition[_location_lookup(hops, "validity_to__isnull")] = True
+        locations = Q(**condition) if locations is None else locations | Q(**condition)
+    if locations is None:
+        # No level to search matches no row, not every row.
+        return Q(pk__in=[])
+    if not location_field:
+        return locations
+    return Q(
         **{
-            location_field + "__uuid": ancestor_uuid,
-            location_field + "__validity_to__isnull": True,
+            f"{location_field}__in": Location.objects.filter(locations).values("id")
         }
     )
-    for i in range(1, levels):
-        filters = filters | Q(
-            **{
-                location_field + "__parent" * i + "__uuid": ancestor_uuid,
-                location_field + "__parent" * i + "__validity_to__isnull": True,
-            }
-        )
-    return filters
 
 
 class HealthFacilityLevel:

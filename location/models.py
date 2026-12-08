@@ -370,6 +370,27 @@ def all_location_ids():
     return set().union(*location_types.values())
 
 
+def location_level_count():
+    """Number of levels of the location tree: one per location type in use.
+
+    Read from the cache the graph is built into, which a location save or
+    delete rebuilds, or from the database when the cache holds nothing;
+    falls back to the configured types while no location exists.
+    """
+    cache_location_if_not_cached()
+    location_types = _cache_get("location_types")
+    if location_types is None:
+        location_types = set(
+            Location.objects.filter(
+                Q(parent__isnull=False) | Q(type="R"), *Location.filter_validity()
+            )
+            .order_by()
+            .values_list("type", flat=True)
+            .distinct()
+        )
+    return len(location_types) or len(LocationConfig.location_types)
+
+
 def extend_allowed_locations(location_pks, strict=True, loc_types=None):
     """
     Get underlying locations for given location PKs.
