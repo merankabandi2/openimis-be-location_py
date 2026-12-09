@@ -13,7 +13,8 @@ class Command(BaseCommand):
         "Read-only report on the all-locations right: the roles holding it and their "
         "active users. Flags an active holder that also has valid district grants, a "
         "holding role that is deleted or blocked while it has active users and, when "
-        "all_locations_expected_roles is configured, a holding role not in that list. "
+        "all_locations_expected_roles (role UUIDs) is configured, a holding role whose "
+        "UUID is not in that list. "
         f"Exit code: 0 nothing flagged, {EXIT_FLAGGED} something flagged, "
         f"{EXIT_FAILED} the audit failed."
     )
@@ -54,7 +55,8 @@ class Command(BaseCommand):
                 states.append("blocked")
             count = active_users.filter(user_roles__role=role, *assigned).distinct().count()
             self.stdout.write(
-                f'  role "{role.name}" ({", ".join([f"id {role.id}", *states])}): {count} active user(s)'
+                f'  role "{role.name}" ({", ".join([f"id {role.id}", f"uuid {role.uuid}", *states])}): '
+                f"{count} active user(s)"
             )
             if states and count:
                 findings.append(
@@ -78,12 +80,15 @@ class Command(BaseCommand):
                 f"{grants} valid district grant(s)"
             )
 
+        # Roles are matched on their UUID: role names are not unique (a duplicated role
+        # can carry the name of the role it copies).
         expected = LocationConfig.all_locations_expected_roles
         if expected is not None:
+            expected_uuids = {str(entry).strip().lower() for entry in expected}
             for role in roles:
-                if role.name not in expected:
+                if str(role.uuid).lower() not in expected_uuids:
                     findings.append(
-                        f'role "{role.name}" (id {role.id}) holds the right and is not in '
-                        "all_locations_expected_roles"
+                        f'role "{role.name}" (id {role.id}, uuid {role.uuid}) holds the right and '
+                        "is not in all_locations_expected_roles"
                     )
         return findings

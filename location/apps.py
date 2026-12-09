@@ -53,7 +53,7 @@ require = RIGHTS.require
 DEFAULT_CFG = {
     "location_types": ["R", "D", "W", "V"],
     "no_location_check": False,
-    # Names of the roles expected to hold the all-locations right; read only by
+    # UUIDs of the roles expected to hold the all-locations right; read only by
     # the audit_all_locations_right command. None: not checked.
     "all_locations_expected_roles": None,
     "health_facility_level": [

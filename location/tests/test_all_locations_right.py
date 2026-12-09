@@ -192,8 +192,22 @@ class AllLocationsRightFilterTest(AllLocationsFixture):
         self.assertEqual(self.first_district_only(), self.reads(self.granted))
 
     def test_members_of_a_deleted_role_are_not_unrestricted(self):
+        self.assertTrue(is_unrestricted_for_locations(self.holder))
+        stale = list(self.holder.i_user.rights)
         self.holder_role.delete_history()
-        # core still lists the right of the deleted role among the user's rights
+        # cached rights that still list the right of the deleted role
+        set_user_rights(self.holder.i_user.id, stale)
+        self.assertIn(ALL_LOCATIONS, self.holder.i_user.rights)
+        self.assertFalse(is_unrestricted_for_locations(self.holder))
+        self.assertEqual(self.nothing(), self.reads(self.holder))
+
+    def test_withdrawn_assignment_with_stale_rights_is_not_unrestricted(self):
+        self.assertTrue(is_unrestricted_for_locations(self.holder))
+        stale = list(self.holder.i_user.rights)
+        # the holder's assignment to holder_role is expired, not deleted
+        create_or_update_user_roles(self.holder.i_user, [self.plain_role.id], None)
+        # cached rights read before the withdrawal commits
+        set_user_rights(self.holder.i_user.id, stale)
         self.assertIn(ALL_LOCATIONS, self.holder.i_user.rights)
         self.assertFalse(is_unrestricted_for_locations(self.holder))
         self.assertEqual(self.nothing(), self.reads(self.holder))
@@ -444,7 +458,7 @@ class AuditAllLocationsRightTest(TestCase):
         out, error = self.audit()
         self.assertIsNone(error, out)
         self.assertIn("All-locations right 121907: 1 role(s) hold it.", out)
-        self.assertIn(f'role "AllLocCentral" (id {self.central.id}): 1 active user(s)', out)
+        self.assertIn(f'role "AllLocCentral" (id {self.central.id}, uuid {self.central.uuid}): 1 active user(s)', out)
         self.assertNotIn("AllLocField", out)
         self.assertIn("No finding.", out)
 
@@ -458,19 +472,50 @@ class AuditAllLocationsRightTest(TestCase):
         )
         self.assertNotIn("allloc_aud_field", out)
 
+    def expect(self, *roles):
+        return mock.patch.object(LocationConfig, "all_locations_expected_roles", [str(r.uuid) for r in roles])
+
     def test_flags_a_holding_role_outside_the_expected_list(self):
         stray = create_test_role(["gql_query_locations_perms"], name="AllLocStray")
         grant(stray)
-        with mock.patch.object(LocationConfig, "all_locations_expected_roles", ["AllLocCentral"]):
+        with self.expect(self.central):
             out, error = self.audit()
         self.assertEqual(1, error.returncode, out)
         self.assertIn(
-            f'FLAG role "AllLocStray" (id {stray.id}) holds the right and is not in all_locations_expected_roles',
+            f'FLAG role "AllLocStray" (id {stray.id}, uuid {stray.uuid}) holds the right and is not in '
+            "all_locations_expected_roles",
             out,
         )
         self.assertNotIn('FLAG role "AllLocCentral"', out)
 
-        with mock.patch.object(LocationConfig, "all_locations_expected_roles", ["AllLocCentral", "AllLocStray"]):
+        with self.expect(self.central, stray):
+            out, error = self.audit()
+        self.assertIsNone(error, out)
+
+    def test_flags_a_holding_role_that_shares_the_name_of_an_expected_role(self):
+        # create_test_role returns the existing role of that name: the twin is created directly
+        twin = Role.objects.create(name="AllLocCentral", is_system=0, is_blocked=False, audit_user_id=-1)
+        grant(twin)
+        with self.expect(self.central):
+            out, error = self.audit()
+        self.assertEqual(1, error.returncode, out)
+        self.assertIn(
+            f'FLAG role "AllLocCentral" (id {twin.id}, uuid {twin.uuid}) holds the right and is not in '
+            "all_locations_expected_roles",
+            out,
+        )
+        self.assertNotIn(f'FLAG role "AllLocCentral" (id {self.central.id}', out)
+
+    def test_expected_roles_given_by_name_match_no_role(self):
+        with mock.patch.object(LocationConfig, "all_locations_expected_roles", ["AllLocCentral"]):
+            out, error = self.audit()
+        self.assertEqual(1, error.returncode, out)
+        self.assertIn(f'FLAG role "AllLocCentral" (id {self.central.id}, uuid {self.central.uuid})', out)
+
+    def test_expected_uuids_match_whatever_their_case(self):
+        with mock.patch.object(
+            LocationConfig, "all_locations_expected_roles", [f" {str(self.central.uuid).upper()} "]
+        ):
             out, error = self.audit()
         self.assertIsNone(error, out)
 
@@ -498,7 +543,7 @@ class AuditAllLocationsRightTest(TestCase):
         empty.delete_history()
         out, error = self.audit()
         self.assertIsNone(error, out)
-        self.assertIn(f'role "AllLocEmpty" (id {empty.id}, deleted): 0 active user(s)', out)
+        self.assertIn(f'role "AllLocEmpty" (id {empty.id}, uuid {empty.uuid}, deleted): 0 active user(s)', out)
 
     def test_a_failure_exits_with_code_2(self):
         with mock.patch.object(RoleRight.objects, "filter", side_effect=DatabaseError("unreachable")):
