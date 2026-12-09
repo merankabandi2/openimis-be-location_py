@@ -31,6 +31,7 @@ from location.models import (
     UserDistrict,
     LocationMutation,
     HealthFacilityMutation,
+    is_unrestricted_for_locations,
 )
 from location.services import LocationService, HealthFacilityService
 from location.apps import LocationConfig
@@ -168,7 +169,7 @@ class Query(graphene.ObjectType):
             filters += [Q(location__parent__uuid=region_uuid)]
 
         if kwargs.get("ignore_location", False) is False:
-            if settings.ROW_SECURITY and not info.context.user._u.is_superuser:
+            if settings.ROW_SECURITY and not is_unrestricted_for_locations(info.context.user._u):
                 filters += [
                     LocationManager().build_user_location_filter_query(
                         info.context.user._u, loc_types=["D"]

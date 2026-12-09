@@ -90,6 +90,36 @@ def free_cache_post_user_save(sender, instance, **kwargs):
     free_cache_for_user_now_and_on_commit(instance.id)
 
 
+def is_unrestricted_for_locations(user):
+    """Whether the location check lets ``user`` reach every location.
+
+    It covers reads and the writes the user's other rights allow wherever callers
+    check locations (``is_allowed``, ``get_allowed_ids``, the location filters).
+    A superuser always is. An interactive user is when a valid role, held through a
+    valid assignment, carries the all-locations right
+    (``LocationConfig.gql_access_all_locations_perms``). Officers, claim
+    administrators, technical and anonymous users are judged on ``is_superuser`` alone.
+    """
+    if user.is_superuser:
+        return True
+    i_user = core_models.InteractiveUser.is_interactive_user(user)
+    if i_user is None:
+        return False
+    wanted = {str(right) for right in LocationConfig.gql_access_all_locations_perms or ()}
+    if not wanted or not any(str(right) in wanted for right in i_user.rights):
+        return False
+    # The cached rights answer "no" alone. A "yes" is confirmed in the database: the
+    # cache can hold a right withdrawn since it was filled (an entry rebuilt before the
+    # withdrawal commits lives until its TTL), and it counts the rights of a deleted role.
+    return core_models.RoleRight.objects.filter(
+        *core_models.RoleRight.filter_validity(),
+        *core_models.Role.filter_validity(prefix="role__"),
+        *core_models.UserRole.filter_validity(prefix="role__user_roles__"),
+        right_id__in=[int(right) for right in wanted],
+        role__user_roles__user_id=i_user.id,
+    ).exists()
+
+
 class LocationManager(CachedManager):
     def parents(self, location_id, loc_type=None):
         parents = Location.objects.raw(
@@ -242,7 +272,7 @@ class LocationManager(CachedManager):
                 return queryset
             else:
                 return Q()
-        elif not user.is_superuser:
+        elif not is_unrestricted_for_locations(user):
             q_allowed_location = Q(
                 (
                     f"{prefix}__in",
@@ -285,7 +315,7 @@ class LocationManager(CachedManager):
         if not isinstance(user, core_models.InteractiveUser):
             logger.warning(f"Access without filter for user {user.id} ")
             return Q()
-        if user.is_superuser:
+        if is_unrestricted_for_locations(user):
             return Q()
         allowed = self.get_allowed_ids(user)
         cache_location_if_not_cached()
@@ -305,18 +335,17 @@ class LocationManager(CachedManager):
     def get_allowed_ids(self, user, strict=True):
         if hasattr(user, '_u'):
             user = user._u
+        # An unrestricted user is unrestricted here too, even when an Officer or
+        # claim administrator shares its login name: get_user_districts gives it
+        # every district. That set is not kept under the user's own key, which
+        # only ever holds a restricted set.
+        if is_unrestricted_for_locations(user):
+            return [d.location_id for d in UserDistrict(user).get_user_districts(user)]
         cache_name = f"user_locations_{user.id}"
         allowed = _cache_get(cache_name)
         if not allowed:
-            # A superuser is unrestricted, as in is_allowed and the row filter, even
-            # when an Officer or claim administrator shares its login name:
-            # get_user_districts gives it every district.
-            if user.is_superuser:
-                allowed = [
-                    d.location_id for d in UserDistrict(user).get_user_districts(user)
-                ]
             # for CA
-            elif user.is_claim_admin and user.health_facility:
+            if user.is_claim_admin and user.health_facility:
                 allowed = [user.health_facility.location_id]
             elif user.is_officer:
                 allowed = list(
@@ -335,7 +364,7 @@ class LocationManager(CachedManager):
         return allowed
 
     def is_allowed(self, user, locations_id, strict=True):
-        if LocationConfig.no_location_check or user.is_superuser or not settings.ROW_SECURITY:
+        if LocationConfig.no_location_check or is_unrestricted_for_locations(user) or not settings.ROW_SECURITY:
             return True
         allowed = self.get_allowed_ids(user, strict)
         return all(
@@ -508,7 +537,7 @@ class Location(core_models.VersionedModel, core_models.ExtendableModel):
         if (
             settings.ROW_SECURITY and not user.has_perms(
                 LocationConfig.gql_mutation_create_region_locations_perms
-            ) and not user.is_superuser
+            ) and not is_unrestricted_for_locations(user)
         ):
             if user.is_officer:
                 from core.models import Officer
@@ -667,7 +696,7 @@ class HealthFacility(core_models.VersionedModel, core_models.ExtendableModel):
             queryset = cls.filter_queryset(queryset)
         if settings.ROW_SECURITY and user.is_anonymous:
             return queryset.filter(id=-1)
-        if settings.ROW_SECURITY and not user._u.is_superuser:
+        if settings.ROW_SECURITY and not is_unrestricted_for_locations(user._u):
             return LocationManager().build_user_location_filter_query(
                 user._u, queryset=queryset, loc_types=["D"]
             )
@@ -731,8 +760,11 @@ class UserDistrict(core_models.VersionedModel):
         """
         if hasattr(user, "_u"):
             user = user._u
+        unrestricted = is_unrestricted_for_locations(user)
         cachestringkey = f"user_districts_{user.id}"
-        if LocationConfig.no_location_check:
+        # Every district, the one answer of all unrestricted users: kept under one
+        # shared key, so a user's own key only ever holds its granted districts.
+        if LocationConfig.no_location_check or unrestricted:
             cachestringkey = "user_districts_all"
         cachedata = _cache_get(cachestringkey)
         districts = []
@@ -740,7 +772,7 @@ class UserDistrict(core_models.VersionedModel):
             cache_location_if_not_cached()
             cache_location_type = _cache_get("location_types")
             cachedata = []
-            if user.is_superuser or LocationConfig.no_location_check:
+            if unrestricted or LocationConfig.no_location_check:
                 for loc in cache_location_type['D']:
                     cachedata.append([0, loc])
             elif not isinstance(user, core_models.InteractiveUser):

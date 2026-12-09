@@ -7,7 +7,7 @@ import rejected every UAT baseline village for Admin (UAT OCM-1128).
 from django.core.cache import caches
 from django.test import TestCase
 
-from core.test_helpers import create_test_interactive_user, create_test_officer
+from core.test_helpers import create_test_interactive_user, create_test_officer, create_test_role
 from core.utils import clear_access_cache
 from location.models import LocationManager
 from location.test_helpers import create_test_village
@@ -25,7 +25,11 @@ class SuperuserOfficerAllowedLocationsTest(TestCase):
         clear_access_cache()
 
     def _officer_user(self, username, superuser):
-        user = create_test_interactive_user(username=username, custom_props={"is_superuser": superuser})
+        # a role without the all-locations right: only the superuser flag lifts the filter
+        role = create_test_role(["gql_query_locations_perms"], name="OP3282Role")
+        user = create_test_interactive_user(
+            username=username, roles=[role.id], custom_props={"is_superuser": superuser}
+        )
         # has_login: the officer is the user's own login (InteractiveUser.is_officer)
         create_test_officer(custom_props={"code": username, "has_login": True}, villages=[self.officer_village])
         # creating the user already looked up (and kept) "not an officer"
